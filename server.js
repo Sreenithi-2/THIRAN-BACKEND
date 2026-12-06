@@ -80,7 +80,8 @@ app.get('/api/health', (req, res) => {
       isAtlas: mongoStatus.isAtlas,
       configured: mongoStatus.configured,
       connected: mongoStatus.ready,
-      error: mongoStatus.error
+      error: mongoStatus.error,
+      diagnostics: mongoStatus.diagnostics
     },
     mongodbConnected: mongoStatus.ready,
     secondaryDatabase: {
