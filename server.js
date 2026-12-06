@@ -19,10 +19,26 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 // Middleware configuration
+const configuredOrigins = (process.env.CORS_ORIGIN || '*')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
+
 app.use(cors({
-  origin: '*',
+  origin: function (origin, callback) {
+    // Allow non-browser requests (no Origin) or wildcard '*'
+    if (!origin || configuredOrigins.includes('*') || configuredOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    // Always allow local development origins
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error(`CORS origin '${origin}' is not allowed.`));
+  },
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  optionsSuccessStatus: 204
 }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -117,11 +133,15 @@ app.use((err, req, res, next) => {
 // Start Express Server
 let server = null;
 
-function startServer(port = PORT) {
+async function startServer(port = PORT) {
+  // Establish database connections before opening HTTP port so early login requests do not race startup
+  await connectMongoDB();
+  await testConnection();
+
   return new Promise((resolve, reject) => {
     const s = app.listen(port);
 
-    s.on('listening', async () => {
+    s.on('listening', () => {
       server = s;
       console.log('===================================================');
       console.log(` THIRAN (திறன்) Backend Server`);
@@ -129,10 +149,6 @@ function startServer(port = PORT) {
       console.log(` Health Check: http://localhost:${port}/api/health`);
       console.log(` Environment: ${process.env.NODE_ENV || 'development'}`);
       console.log('===================================================');
-
-      // Initialize database connections
-      await connectMongoDB();
-      await testConnection();
       resolve(s);
     });
 

@@ -4,7 +4,7 @@ const dotenv = require('dotenv');
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const { pool } = require('../config/db');
-const { connectMongoDB } = require('../config/mongodb');
+const { ensureMongoConnected, isMongoNetworkError } = require('../config/mongodb');
 const { revokeToken } = require('../middleware/authMiddleware');
 
 dotenv.config();
@@ -14,13 +14,8 @@ const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-async function ensureMongoConnected() {
-  if (mongoose.connection.readyState === 1) return true;
-  if (process.env.MONGODB_URI) {
-    await connectMongoDB();
-    return mongoose.connection.readyState === 1;
-  }
-  return false;
+function shouldUseMongoPrimary() {
+  return Boolean(process.env.MONGODB_URI && process.env.MONGODB_URI.trim()) || process.env.NODE_ENV === 'production';
 }
 
 function formatSafeUser(userDoc) {
@@ -101,8 +96,8 @@ async function register(req, res) {
       });
     }
 
-    // 5. MongoDB Primary Storage
-    if (process.env.MONGODB_URI) {
+    // 5. MongoDB Primary Storage (Required in production; no in-memory fallback)
+    if (shouldUseMongoPrimary()) {
       const isMongoReady = await ensureMongoConnected();
       if (!isMongoReady) {
         return res.status(503).json({
@@ -192,6 +187,12 @@ async function register(req, res) {
         message: 'An account with this email address already exists.'
       });
     }
+    if (isMongoNetworkError(error)) {
+      return res.status(503).json({
+        success: false,
+        message: 'Database Unavailable: MongoDB Atlas is currently not connected. Please verify database connectivity.'
+      });
+    }
     return res.status(500).json({
       success: false,
       message: 'Server error occurred during user registration.',
@@ -217,8 +218,8 @@ async function login(req, res) {
 
     const trimmedEmail = email.trim().toLowerCase();
 
-    // 1. MongoDB Primary Authentication
-    if (process.env.MONGODB_URI) {
+    // 1. MongoDB Primary Authentication (Required in production; no in-memory fallback)
+    if (shouldUseMongoPrimary()) {
       const isMongoReady = await ensureMongoConnected();
       if (!isMongoReady) {
         return res.status(503).json({
@@ -318,6 +319,12 @@ async function login(req, res) {
     });
   } catch (error) {
     console.error('[Login Error]', error);
+    if (isMongoNetworkError(error)) {
+      return res.status(503).json({
+        success: false,
+        message: 'Database Unavailable: MongoDB Atlas is currently not connected. Please verify database connectivity.'
+      });
+    }
     return res.status(500).json({
       success: false,
       message: 'Server error occurred during login.',
@@ -341,8 +348,8 @@ async function getMe(req, res) {
       });
     }
 
-    // 1. Try MongoDB if configured
-    if (process.env.MONGODB_URI) {
+    // 1. Try MongoDB if configured or in production
+    if (shouldUseMongoPrimary()) {
       const isMongoReady = await ensureMongoConnected();
       if (!isMongoReady) {
         return res.status(503).json({

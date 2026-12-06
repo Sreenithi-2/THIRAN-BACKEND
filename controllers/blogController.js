@@ -3,18 +3,9 @@ const jwt = require('jsonwebtoken');
 const Blog = require('../models/Blog');
 const User = require('../models/User');
 const { pool } = require('../config/db');
-const { connectMongoDB } = require('../config/mongodb');
+const { ensureMongoConnected } = require('../config/mongodb');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'thiran_fallback_jwt_secret_key_2026';
-
-async function ensureMongoConnected() {
-  if (mongoose.connection.readyState === 1) return true;
-  if (process.env.MONGODB_URI) {
-    await connectMongoDB();
-    return mongoose.connection.readyState === 1;
-  }
-  return false;
-}
 
 /**
  * Format blog object consistently for API consumers

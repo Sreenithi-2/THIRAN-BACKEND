@@ -14,6 +14,7 @@ let isConnected = false;
 let connectionError = null;
 let listenersAttached = false;
 let lastDiagnostics = null;
+let connectPromise = null;
 
 /**
  * Normalize env URI (trim whitespace and accidental surrounding quotes from dashboard env UI)
@@ -289,74 +290,109 @@ async function connectMongoDB(customUri = null) {
     return true;
   }
 
-  try {
-    const options = {
-      dbName: uriMeta.targetDbName,
-      family: 4,
-      autoSelectFamily: false,
-      serverSelectionTimeoutMS: 10000,
-      connectTimeoutMS: 10000
-    };
-
-    console.log(`[MongoDB] Connecting to ${uriMeta.scheme}://${uriMeta.host}/${options.dbName} (user: ${uriMeta.username})...`);
-    await mongoose.connect(uri, options);
-    isConnected = true;
-    connectionError = null;
-    lastDiagnostics = {
-      checkedAt: new Date().toISOString(),
-      runtime: getRuntimeMetadata(),
-      host: uriMeta.host,
-      scheme: uriMeta.scheme,
-      database: options.dbName,
-      dnsSrvResolved: true,
-      tlsConnected: true
-    };
-
-    console.log(`[MongoDB Atlas] Connected to database '${options.dbName}' on host '${uriMeta.host}'.`);
-    return true;
-  } catch (error) {
-    isConnected = false;
-    const shardErrors = extractShardErrors(error);
-    const combinedMessages = [
-      error.message || '',
-      ...shardErrors.map(s => s.error || '')
-    ].join(' | ');
-
-    const isSslAlert80 =
-      combinedMessages.includes('SSL alert number 80') ||
-      combinedMessages.includes('tlsv1 alert internal error') ||
-      combinedMessages.includes('ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR');
-
-    const isAuthError =
-      combinedMessages.includes('Authentication failed') ||
-      combinedMessages.includes('bad auth') ||
-      error.code === 8000;
-
-    lastDiagnostics = await runSafeDiagnostics(uriMeta, shardErrors);
-
-    if (isSslAlert80) {
-      const ipHint = lastDiagnostics && lastDiagnostics.detectedPublicIpv4
-        ? ` Detected outbound IPv4: ${lastDiagnostics.detectedPublicIpv4}.`
-        : '';
-      connectionError = `Atlas rejected TLS handshake (SSL alert number 80 / tlsv1 alert internal error) on shard connections.${ipHint} Verify this outbound IPv4 (or full cloud CIDR range) is Active in MongoDB Atlas Network Access and that cluster '${uriMeta.host}' is not paused.`;
-      console.error(`[MongoDB Atlas Notice] ${connectionError}`);
-      console.error('[MongoDB Atlas Notice] Note: On Render or other cloud platforms, confirm the exact egress IP in Connect -> Outbound (or check diagnostics.detectedPublicIpv4 in /api/health) against Atlas Network Access.');
-    } else if (isAuthError) {
-      connectionError = `MongoDB authentication failed for user '${uriMeta.username}'. Verify Atlas Database Access credentials and password URL encoding.`;
-      console.error(`[MongoDB Error] ${connectionError}`);
-    } else {
-      connectionError = error.message;
-      console.error('[MongoDB Error] Failed to connect to MongoDB Atlas:', error.message);
-    }
-
-    if (shardErrors.length > 0) {
-      shardErrors.forEach(s => {
-        console.error(`[MongoDB Shard Detail] ${s.host} (${s.type}): ${s.error.trim()}`);
-      });
-    }
-
-    return false;
+  // Deduplicate concurrent connection attempts (e.g., startup + early incoming requests)
+  if (connectPromise) {
+    return connectPromise;
   }
+
+  connectPromise = (async () => {
+    try {
+      const options = {
+        dbName: uriMeta.targetDbName,
+        family: 4,
+        autoSelectFamily: false,
+        serverSelectionTimeoutMS: 10000,
+        connectTimeoutMS: 10000
+      };
+
+      console.log(`[MongoDB] Connecting to ${uriMeta.scheme}://${uriMeta.host}/${options.dbName} (user: ${uriMeta.username})...`);
+      await mongoose.connect(uri, options);
+      isConnected = true;
+      connectionError = null;
+      lastDiagnostics = {
+        checkedAt: new Date().toISOString(),
+        runtime: getRuntimeMetadata(),
+        host: uriMeta.host,
+        scheme: uriMeta.scheme,
+        database: options.dbName,
+        dnsSrvResolved: true,
+        tlsConnected: true
+      };
+
+      console.log(`[MongoDB Atlas] Connected to database '${options.dbName}' on host '${uriMeta.host}'.`);
+      return true;
+    } catch (error) {
+      isConnected = false;
+      const shardErrors = extractShardErrors(error);
+      const combinedMessages = [
+        error.message || '',
+        ...shardErrors.map(s => s.error || '')
+      ].join(' | ');
+
+      const isSslAlert80 =
+        combinedMessages.includes('SSL alert number 80') ||
+        combinedMessages.includes('tlsv1 alert internal error') ||
+        combinedMessages.includes('ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR');
+
+      const isAuthError =
+        combinedMessages.includes('Authentication failed') ||
+        combinedMessages.includes('bad auth') ||
+        error.code === 8000;
+
+      lastDiagnostics = await runSafeDiagnostics(uriMeta, shardErrors);
+
+      if (isSslAlert80) {
+        const ipHint = lastDiagnostics && lastDiagnostics.detectedPublicIpv4
+          ? ` Detected outbound IPv4: ${lastDiagnostics.detectedPublicIpv4}.`
+          : '';
+        connectionError = `Atlas rejected TLS handshake (SSL alert number 80 / tlsv1 alert internal error) on shard connections.${ipHint} Verify this outbound IPv4 (or full cloud CIDR range) is Active in MongoDB Atlas Network Access and that cluster '${uriMeta.host}' is not paused.`;
+        console.error(`[MongoDB Atlas Notice] ${connectionError}`);
+        console.error('[MongoDB Atlas Notice] Note: On Render or other cloud platforms, confirm the exact egress IP in Connect -> Outbound (or check diagnostics.detectedPublicIpv4 in /api/health) against Atlas Network Access.');
+      } else if (isAuthError) {
+        connectionError = `MongoDB authentication failed for user '${uriMeta.username}'. Verify Atlas Database Access credentials and password URL encoding.`;
+        console.error(`[MongoDB Error] ${connectionError}`);
+      } else {
+        connectionError = error.message;
+        console.error('[MongoDB Error] Failed to connect to MongoDB Atlas:', error.message);
+      }
+
+      if (shardErrors.length > 0) {
+        shardErrors.forEach(s => {
+          console.error(`[MongoDB Shard Detail] ${s.host} (${s.type}): ${s.error.trim()}`);
+        });
+      }
+
+      return false;
+    }
+  })().finally(() => {
+    connectPromise = null;
+  });
+
+  return connectPromise;
+}
+
+/**
+ * Shared guard to ensure Mongoose is connected (readyState === 1) before DB operations
+ */
+async function ensureMongoConnected() {
+  if (mongoose.connection.readyState === 1) return true;
+  if (!sanitizeEnvUri(process.env.MONGODB_URI || '')) return false;
+  await connectMongoDB();
+  return mongoose.connection.readyState === 1;
+}
+
+function isMongoNetworkError(error) {
+  if (!error) return false;
+  const name = error.name || '';
+  const msg = error.message || '';
+  return (
+    name === 'MongooseServerSelectionError' ||
+    name === 'MongoNetworkError' ||
+    name === 'MongoServerSelectionError' ||
+    name === 'MongoNotConnectedError' ||
+    msg.includes('Client must be connected') ||
+    msg.includes('Topology is closed')
+  );
 }
 
 /**
@@ -401,6 +437,8 @@ function getMongoStatus() {
 module.exports = {
   connectMongoDB,
   disconnectMongoDB,
+  ensureMongoConnected,
+  isMongoNetworkError,
   getMongoStatus,
   parseSafeUriMetadata,
   mongoose
