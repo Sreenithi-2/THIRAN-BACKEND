@@ -1,21 +1,36 @@
 const dns = require('dns');
 
 /**
- * Configure Node.js DNS resolution to use public DNS servers (Google & Cloudflare).
- * This resolves the Windows Node.js bug where the default system DNS fails
- * MongoDB Atlas SRV record lookups with 'querySrv ECONNREFUSED'.
+ * Configure Node.js DNS resolution cleanly across Windows and Linux (Render).
+ * - Prioritizes IPv4 over IPv6/NAT64 everywhere via ipv4first.
+ * - Uses Google/Cloudflare nameservers on Windows where default local DNS fails
+ *   MongoDB Atlas SRV lookups with 'querySrv ECONNREFUSED', while preserving
+ *   the container's native DNS resolver on Linux/cloud hosts unless needed.
  */
 function setupDns() {
   try {
     if (typeof dns.setDefaultResultOrder === 'function') {
-      // Prioritize native IPv4 over carrier DNS64/NAT64 (64:ff9b::) addresses in dns.lookup()
       dns.setDefaultResultOrder('ipv4first');
     }
-    dns.setServers(['8.8.8.8', '1.1.1.1', '8.8.4.4']);
-    console.log('[DNS] Node.js DNS configured with ipv4first order and Google (8.8.8.8) / Cloudflare (1.1.1.1) nameservers.');
+
+    if (process.platform === 'win32') {
+      dns.setServers(['8.8.8.8', '1.1.1.1', '8.8.4.4']);
+      console.log('[DNS] Windows DNS configured with ipv4first order and Google (8.8.8.8) / Cloudflare (1.1.1.1) nameservers.');
+    } else {
+      console.log('[DNS] DNS configured with ipv4first order using system resolver.');
+    }
     return true;
   } catch (err) {
-    console.warn('[DNS Warning] Failed to configure custom DNS servers:', err.message);
+    console.warn('[DNS Warning] Failed to configure DNS settings:', err.message);
+    return false;
+  }
+}
+
+function enablePublicDnsFallback() {
+  try {
+    dns.setServers(['8.8.8.8', '1.1.1.1', '8.8.4.4']);
+    return true;
+  } catch (_) {
     return false;
   }
 }
@@ -23,4 +38,4 @@ function setupDns() {
 // Execute immediately when required
 setupDns();
 
-module.exports = { setupDns };
+module.exports = { setupDns, enablePublicDnsFallback };

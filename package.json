@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Backend API for THIRAN (திறன்) Online Learning Platform",
   "main": "server.js",
+  "engines": {
+    "node": ">=20.19.0 <25.0.0"
+  },
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",

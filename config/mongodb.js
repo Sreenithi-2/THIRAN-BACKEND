@@ -1,5 +1,5 @@
 // Configure DNS resolution before Mongoose or MongoDB driver initiates connections
-require('./dns');
+const { enablePublicDnsFallback } = require('./dns');
 
 const path = require('path');
 const dns = require('dns').promises;
@@ -14,6 +14,33 @@ let isConnected = false;
 let connectionError = null;
 let listenersAttached = false;
 let lastDiagnostics = null;
+
+/**
+ * Normalize env URI (trim whitespace and accidental surrounding quotes from dashboard env UI)
+ */
+function sanitizeEnvUri(rawValue) {
+  if (!rawValue || typeof rawValue !== 'string') return '';
+  let trimmed = rawValue.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function getRuntimeMetadata() {
+  let mongodbDriverVersion = null;
+  try {
+    mongodbDriverVersion = require('mongodb/package.json').version;
+  } catch (_) {}
+
+  return {
+    nodeVersion: process.version,
+    opensslVersion: process.versions.openssl,
+    mongooseVersion: mongoose.version,
+    mongodbDriverVersion,
+    platform: process.platform
+  };
+}
 
 /**
  * Parse a MongoDB connection URI without returning or logging credentials.
@@ -79,6 +106,7 @@ function extractShardErrors(error) {
 async function runSafeDiagnostics(uriMeta, shardErrors = []) {
   const diag = {
     checkedAt: new Date().toISOString(),
+    runtime: getRuntimeMetadata(),
     host: uriMeta.host || null,
     scheme: uriMeta.scheme || null,
     database: uriMeta.targetDbName || 'thiran_db',
@@ -90,16 +118,24 @@ async function runSafeDiagnostics(uriMeta, shardErrors = []) {
     shardErrors
   };
 
-  try {
-    const ipRes = await fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(2500) });
-    if (ipRes.ok) {
-      const ipJson = await ipRes.json();
-      diag.detectedPublicIpv4 = ipJson.ip || null;
-      if (diag.detectedPublicIpv4) {
-        console.log(`[MongoDB Diagnostics] Current egress Public IPv4: ${diag.detectedPublicIpv4}`);
+  for (const probe of [
+    { url: 'https://api.ipify.org?format=json', json: true },
+    { url: 'https://ipv4.icanhazip.com', json: false }
+  ]) {
+    try {
+      const ipRes = await fetch(probe.url, { signal: AbortSignal.timeout(4000) });
+      if (ipRes.ok) {
+        const detected = probe.json
+          ? (await ipRes.json()).ip
+          : (await ipRes.text()).trim();
+        if (detected) {
+          diag.detectedPublicIpv4 = detected;
+          console.log(`[MongoDB Diagnostics] Current egress Public IPv4: ${diag.detectedPublicIpv4}`);
+          break;
+        }
       }
-    }
-  } catch (_) {}
+    } catch (_) {}
+  }
 
   if (!uriMeta.valid || !uriMeta.host) {
     return diag;
@@ -107,7 +143,13 @@ async function runSafeDiagnostics(uriMeta, shardErrors = []) {
 
   try {
     if (uriMeta.isSrv) {
-      const srv = await dns.resolveSrv(`_mongodb._tcp.${uriMeta.host}`);
+      let srv;
+      try {
+        srv = await dns.resolveSrv(`_mongodb._tcp.${uriMeta.host}`);
+      } catch (primaryDnsErr) {
+        enablePublicDnsFallback();
+        srv = await dns.resolveSrv(`_mongodb._tcp.${uriMeta.host}`);
+      }
       diag.dnsSrvResolved = Array.isArray(srv) && srv.length > 0;
       diag.srvTargets = srv.map(r => `${r.name}:${r.port}`);
       console.log(`[MongoDB Diagnostics] DNS SRV resolved ${diag.srvTargets.length} shard(s) for ${uriMeta.host}: ${diag.srvTargets.join(', ')}`);
@@ -136,6 +178,8 @@ async function runSafeDiagnostics(uriMeta, shardErrors = []) {
         host: probeHost,
         port: probePort,
         servername: probeHost,
+        family: 4,
+        autoSelectFamily: false,
         rejectUnauthorized: true,
         timeout: 4000
       }, () => {
@@ -210,7 +254,7 @@ function attachConnectionListeners() {
 async function connectMongoDB(customUri = null) {
   attachConnectionListeners();
 
-  const uri = (customUri || process.env.MONGODB_URI || '').trim();
+  const uri = sanitizeEnvUri(customUri || process.env.MONGODB_URI || '');
 
   if (!uri) {
     const msg = 'MONGODB_URI is not defined in environment variables. Configure backend/.env with your MongoDB Atlas connection string.';
@@ -248,6 +292,8 @@ async function connectMongoDB(customUri = null) {
   try {
     const options = {
       dbName: uriMeta.targetDbName,
+      family: 4,
+      autoSelectFamily: false,
       serverSelectionTimeoutMS: 10000,
       connectTimeoutMS: 10000
     };
@@ -258,6 +304,7 @@ async function connectMongoDB(customUri = null) {
     connectionError = null;
     lastDiagnostics = {
       checkedAt: new Date().toISOString(),
+      runtime: getRuntimeMetadata(),
       host: uriMeta.host,
       scheme: uriMeta.scheme,
       database: options.dbName,
@@ -288,9 +335,12 @@ async function connectMongoDB(customUri = null) {
     lastDiagnostics = await runSafeDiagnostics(uriMeta, shardErrors);
 
     if (isSslAlert80) {
-      connectionError = `Atlas rejected TLS handshake (SSL alert number 80 / tlsv1 alert internal error) on shard connections. Ensure your current IPv4 address is Active in MongoDB Atlas Network Access and that cluster '${uriMeta.host}' is not paused.`;
+      const ipHint = lastDiagnostics && lastDiagnostics.detectedPublicIpv4
+        ? ` Detected outbound IPv4: ${lastDiagnostics.detectedPublicIpv4}.`
+        : '';
+      connectionError = `Atlas rejected TLS handshake (SSL alert number 80 / tlsv1 alert internal error) on shard connections.${ipHint} Verify this outbound IPv4 (or full cloud CIDR range) is Active in MongoDB Atlas Network Access and that cluster '${uriMeta.host}' is not paused.`;
       console.error(`[MongoDB Atlas Notice] ${connectionError}`);
-      console.error('[MongoDB Atlas Notice] Tip: Atlas shards use IPv4 only. On dual-stack (IPv4+IPv6) networks, Atlas Network Access "Add Current IP Address" may add IPv6 or an older rotated CGNAT IPv4 instead of your active IPv4 address.');
+      console.error('[MongoDB Atlas Notice] Note: On Render or other cloud platforms, confirm the exact egress IP in Connect -> Outbound (or check diagnostics.detectedPublicIpv4 in /api/health) against Atlas Network Access.');
     } else if (isAuthError) {
       connectionError = `MongoDB authentication failed for user '${uriMeta.username}'. Verify Atlas Database Access credentials and password URL encoding.`;
       console.error(`[MongoDB Error] ${connectionError}`);
@@ -333,7 +383,7 @@ function getMongoStatus() {
 
   const stateCode = mongoose.connection.readyState;
   const isReady = stateCode === 1;
-  const rawUri = process.env.MONGODB_URI || '';
+  const rawUri = sanitizeEnvUri(process.env.MONGODB_URI || '');
   const isConfigured = Boolean(rawUri && !rawUri.includes('<password>') && !rawUri.includes('<username>'));
 
   return {
@@ -344,7 +394,7 @@ function getMongoStatus() {
     database: process.env.MONGODB_DB_NAME || 'thiran_db',
     error: isReady ? null : (connectionError || 'MongoDB Atlas is not connected'),
     isAtlas: rawUri.includes('mongodb+srv://') || rawUri.includes('.mongodb.net'),
-    diagnostics: lastDiagnostics
+    diagnostics: lastDiagnostics || { runtime: getRuntimeMetadata() }
   };
 }
 
